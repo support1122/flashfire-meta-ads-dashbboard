@@ -63,6 +63,7 @@ function fmtRevenue(amount: number, currency: string): string {
 }
 
 let crmClient: MongoClient | null = null;
+let dashboardClient: MongoClient | null = null;
 
 async function getCrmDb() {
   if (!crmClient) {
@@ -70,6 +71,16 @@ async function getCrmDb() {
     await crmClient.connect();
   }
   return crmClient.db("test");
+}
+
+// stripe_pending_registrations lives in the dashboard cluster (CLIENTS_TRACKING_MONGODB_URI),
+// not in the CRM cluster (SALES_MONGO_URI)
+async function getDashboardDb() {
+  if (!dashboardClient) {
+    dashboardClient = new MongoClient(process.env.CLIENTS_TRACKING_MONGODB_URI!);
+    await dashboardClient.connect();
+  }
+  return dashboardClient.db();
 }
 
 export type CampaignRevenue = {
@@ -201,7 +212,8 @@ export async function getStripeRevenueBycampaign(
           .filter(Boolean);
 
         if (unmatchedNames.length > 0) {
-          const pendingRegs = await db.collection("stripe_pending_registrations").find(
+          const dashboardDb = await getDashboardDb();
+          const pendingRegs = await dashboardDb.collection("stripe_pending_registrations").find(
             { name: { $in: unmatchedNames } },
             { projection: { email: 1, name: 1 } }
           ).toArray();
