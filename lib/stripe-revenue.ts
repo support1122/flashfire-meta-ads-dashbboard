@@ -5,8 +5,11 @@
  *   1. Fetch paid CRM bookings in date range (by Meta lead date)
  *   2. Collect client emails
  *   3. Look up Stripe charges by those emails → get actual charge amount/currency
- *   4. If no Stripe charge found for a client, fall back to CRM paymentPlan price
- *   5. Group revenue by metaCampaignName
+ *   4. If no Stripe charge found for a client, look up clientName in
+ *      stripe_pending_registrations (same DB) to find their payment email,
+ *      then use that to get the Stripe charge amount/currency
+ *   5. If still not found, fall back to CRM paymentPlan price
+ *   6. Group revenue by metaCampaignName
  */
 
 import Stripe from "stripe";
@@ -167,17 +170,60 @@ export async function getStripeRevenueBycampaign(
       startingAfter = page.data[page.data.length - 1].id;
     }
 
-    // Map email → most recent succeeded charge
+    // Build a map of ALL Stripe charge emails → amount (largest charge wins per email)
+    const allStripeCharges = new Map<string, { amount: number; currency: string }>();
     for (const charge of charges) {
       const email = (charge.billing_details?.email || charge.receipt_email || "").toLowerCase().trim();
-      if (!email || !clientEmails.includes(email)) continue;
-      // Keep the largest charge per email (most likely the actual plan payment)
-      const existing = stripeEmailToCharge.get(email);
+      if (!email) continue;
+      const existing = allStripeCharges.get(email);
       if (!existing || charge.amount > existing.amount) {
-        stripeEmailToCharge.set(email, {
-          amount: charge.amount / 100, // Stripe stores in cents
+        allStripeCharges.set(email, {
+          amount: charge.amount / 100,
           currency: charge.currency.toUpperCase(),
         });
+      }
+    }
+
+    // Step 2a — direct email match
+    for (const clientEmail of clientEmails) {
+      const charge = allStripeCharges.get(clientEmail);
+      if (charge) stripeEmailToCharge.set(clientEmail, charge);
+    }
+
+    // Step 2b — for clients with no direct email match, look up their name in
+    // stripe_pending_registrations to find the payment email they used on Stripe.
+    // This handles cases where the client booked with one email but paid with another.
+    const unmatchedEmails = clientEmails.filter((e) => !stripeEmailToCharge.has(e));
+    if (unmatchedEmails.length > 0) {
+      try {
+        const unmatchedNames = unmatchedEmails
+          .map((e) => (dedupedByEmail.get(e)?.clientName || "").trim())
+          .filter(Boolean);
+
+        if (unmatchedNames.length > 0) {
+          const pendingRegs = await db.collection("stripe_pending_registrations").find(
+            { name: { $in: unmatchedNames } },
+            { projection: { email: 1, name: 1 } }
+          ).toArray();
+
+          const nameToPaymentEmail = new Map<string, string>();
+          for (const reg of pendingRegs) {
+            if (reg.name && reg.email) {
+              nameToPaymentEmail.set(reg.name.trim().toLowerCase(), reg.email.toLowerCase().trim());
+            }
+          }
+
+          for (const clientEmail of unmatchedEmails) {
+            const clientName = (dedupedByEmail.get(clientEmail)?.clientName || "").trim().toLowerCase();
+            if (!clientName) continue;
+            const paymentEmail = nameToPaymentEmail.get(clientName);
+            if (!paymentEmail) continue;
+            const charge = allStripeCharges.get(paymentEmail);
+            if (charge) stripeEmailToCharge.set(clientEmail, charge);
+          }
+        }
+      } catch (e) {
+        console.error("stripe_pending_registrations name lookup failed", e);
       }
     }
   } catch (e) {
