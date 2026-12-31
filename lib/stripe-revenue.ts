@@ -18,6 +18,29 @@ import { MongoClient } from "mongodb";
 const USD_TO_INR = 90;
 const CAD_TO_INR = 60;
 const GBP_TO_INR = 120;
+const EUR_TO_INR = 98;
+const AUD_TO_INR = 58;
+
+/**
+ * CRM `paymentPlan.currency` and Stripe's own currency field are both seen in the
+ * wild as either an ISO code ("USD") or a bare symbol ("$", "£", "€", "₹") — the
+ * CRM form that sets this field stores whatever the price picker displayed, not
+ * a normalized code. Mapped to ISO codes here so toINR/fmtRevenue have one place
+ * that needs to recognize every representation.
+ */
+const CURRENCY_ALIASES: Record<string, string> = {
+  "$": "USD",
+  "£": "GBP",
+  "€": "EUR",
+  "₹": "INR",
+  "RS": "INR",
+  "RS.": "INR",
+};
+
+function normalizeCurrency(currency: string): string {
+  const raw = (currency || "USD").trim().toUpperCase();
+  return CURRENCY_ALIASES[raw] ?? raw;
+}
 
 /**
  * Campaign-name aliases — CRM freezes `metaCampaignName` at the value that was
@@ -45,15 +68,17 @@ export function canonicalCampaignKey(name: string): string {
 }
 
 function toINR(amount: number, currency: string): number {
-  const cur = (currency || "usd").toUpperCase();
+  const cur = normalizeCurrency(currency);
   if (cur === "CAD") return amount * CAD_TO_INR;
   if (cur === "GBP") return amount * GBP_TO_INR;
+  if (cur === "EUR") return amount * EUR_TO_INR;
+  if (cur === "AUD") return amount * AUD_TO_INR;
   if (cur === "INR") return amount;
   return amount * USD_TO_INR;
 }
 
 function fmtRevenue(amount: number, currency: string): string {
-  const cur = (currency || "usd").toUpperCase();
+  const cur = normalizeCurrency(currency);
   const n = amount.toLocaleString("en-US", { maximumFractionDigits: 0 });
   if (cur === "USD") return `$${n}`;
   if (cur === "CAD") return `CA$${n}`;
